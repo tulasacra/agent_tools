@@ -409,9 +409,13 @@ def codex_rows():
         percent = window.get("used_percent")
         reset = window.get("reset_at")
         window_seconds = window.get("limit_window_seconds")
-        if percent is None or reset is None or not window_seconds:
+        if percent is None or not window_seconds:
             continue
         period = {7 * 86400: "7d", 5 * 3600: "5h"}.get(float(window_seconds))
+        if period == "5h" and float(percent) == 0:
+            reset = None
+        elif reset is None:
+            continue
         label = f"Codex (Gpt {period})" if period else "Codex (Gpt)"
         row(label, percent, reset, window_seconds,
             manual_resets_available=available, manual_reset_expirations=expirations)

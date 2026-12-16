@@ -182,6 +182,29 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(rows[0]["error"], "cursor login not found")
         self.assertIsNone(rows[0]["used_percent"])
 
+    def test_codex_only_suppresses_unused_five_hour_timer(self):
+        usage = self.codex_usage()
+        primary = usage["rate_limit"]["primary_window"]
+        primary["used_percent"] = 0
+        usage["rate_limit"]["secondary_window"] = {**primary, "limit_window_seconds": 604800}
+        weekly, short = self.fetch_codex({}, usage)
+        self.assertEqual(weekly["reset_at"], "2026-10-20T00:00:00+00:00")
+        self.assertIsNone(short["reset_at"])
+
+        primary["used_percent"] = 0.1
+        _, short = self.fetch_codex({}, usage)
+        self.assertEqual(short["reset_at"], "2026-10-20T00:00:00+00:00")
+
+    def test_codex_unused_five_hour_window_without_reset_is_still_shown(self):
+        usage = self.codex_usage()
+        primary = usage["rate_limit"]["primary_window"]
+        primary["used_percent"] = 0
+        del primary["reset_at"]
+        short, = self.fetch_codex({}, usage)
+        self.assertIsNone(short["error"])
+        self.assertEqual(short["used_percent"], 0)
+        self.assertIsNone(short["reset_at"])
+
     def test_codex_manual_reset_balance_preserves_zero_and_unknown(self):
         auth = json.dumps({"tokens": {"access_token": "PRIVATE", "account_id": "PRIVATE"}})
         cases = [

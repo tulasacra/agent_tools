@@ -24,6 +24,10 @@ failed rows have an error message and null quota fields. Provider failures
 are reported in the data, with exit status 0, so partial results remain usable.
 HTTP requests and subprocess calls have 30-second timeouts.
 
+At 0% reported usage, `au` treats the Codex five-hour timer as not yet started.
+The terminal and popup show dashes for both reset columns (`reset_at: null` in
+JSON). Positive usage and weekly quotas keep the reported reset time.
+
 Codex's **Manual resets available** balance appears beneath its weekly quota row
 in the terminal and popup. If there is no weekly row, it appears beneath the last
 Codex row. The **Resets in** column shows time until the next
