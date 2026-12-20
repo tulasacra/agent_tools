@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import io
 import json
@@ -119,6 +120,11 @@ class UsageTests(unittest.TestCase):
             "billingCycleEnd": reset * 1000,
         }
 
+    def cursor_jwt(self, exp):
+        def encode(data):
+            return base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).rstrip(b"=").decode()
+        return encode({"alg": "none", "typ": "JWT"}) + "." + encode({"exp": exp}) + ".sig"
+
     def test_cursor_file_token_skips_secret_store(self):
         auth = json.dumps({"accessToken": "PRIVATE"})
         seen = {}
@@ -129,7 +135,12 @@ class UsageTests(unittest.TestCase):
             seen["body"] = body
             return self.cursor_usage()
 
-        with patch.object(Path, "read_text", return_value=auth), \
+        def read_text(path, *args, **kwargs):
+            if path == self.usage.grok_auth_file():
+                raise FileNotFoundError(path)
+            return auth
+
+        with patch.object(Path, "read_text", read_text), \
                 patch.object(subprocess, "run") as run, \
                 patch.object(self.usage, "http_json", side_effect=request):
             rows = self.usage.fetch_wrapper("Cursor", self.usage.cursor_rows)
@@ -140,6 +151,47 @@ class UsageTests(unittest.TestCase):
         self.assertEqual([row["used_percent"] for row in rows], [12.34, 56.78])
         self.assertTrue(all(row["error"] is None for row in rows))
         self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_cursor_grok_session_preferred_over_expired_cli_token(self):
+        grok = json.dumps({"cursor::session": {"key": "GROKTOKEN"}})
+        expired = self.cursor_jwt(1)
+        cli = json.dumps({"storedIn": "os-secret-store"})
+        secret = json.dumps({"accessToken": expired, "refreshToken": "REFRESH"})
+        seen = {}
+
+        def request(url, headers, method="GET", body=None):
+            seen["authorization"] = headers["Authorization"]
+            return self.cursor_usage()
+
+        def read_text(path, *args, **kwargs):
+            if path == self.usage.grok_auth_file():
+                return grok
+            return cli
+
+        with patch.object(Path, "read_text", read_text), \
+                patch.object(subprocess, "run") as run, \
+                patch.object(self.usage, "http_json", side_effect=request):
+            rows = self.usage.fetch_wrapper("Cursor", self.usage.cursor_rows)
+        run.assert_not_called()
+        self.assertEqual(seen["authorization"], "Bearer GROKTOKEN")
+        self.assertTrue(all(row["error"] is None for row in rows))
+        dumped = json.dumps(rows)
+        self.assertNotIn("GROKTOKEN", dumped)
+        self.assertNotIn(expired, dumped)
+        self.assertNotIn("REFRESH", dumped)
+
+        def read_expired_cli(path, *args, **kwargs):
+            if path == self.usage.grok_auth_file():
+                raise FileNotFoundError(path)
+            return json.dumps({"accessToken": expired})
+
+        with patch.object(Path, "read_text", read_expired_cli), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout="secret = " + secret + "\n")), \
+                patch.object(Path, "glob", return_value=[]):
+            rows = self.usage.fetch_wrapper("Cursor", self.usage.cursor_rows)
+        self.assertEqual(rows[0]["error"], "cursor login expired")
+        self.assertIsNone(rows[0]["used_percent"])
 
     def test_cursor_secret_store_token_and_keyring_fallback(self):
         secret = json.dumps({"accessToken": "PRIVATE", "refreshToken": "REFRESH"})
@@ -152,6 +204,8 @@ class UsageTests(unittest.TestCase):
             return self.cursor_usage()
 
         def read_text(path, *args, **kwargs):
+            if path == self.usage.grok_auth_file():
+                raise FileNotFoundError(path)
             return auth if path.name == "auth.json" else keyring
 
         with patch.object(Path, "read_text", read_text), \
@@ -175,7 +229,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(seen["authorization"], "Bearer PRIVATE")
         self.assertTrue(all(row["error"] is None for row in rows))
 
-        with patch.object(Path, "read_text", return_value=auth), \
+        with patch.object(Path, "read_text", read_text), \
                 patch.object(subprocess, "run", side_effect=OSError("no secret service")), \
                 patch.object(Path, "glob", return_value=[]):
             rows = self.usage.fetch_wrapper("Cursor", self.usage.cursor_rows)

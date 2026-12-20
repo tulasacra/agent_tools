@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import concurrent.futures
 import json
 import math
+import os
 import re
 import subprocess
 import threading
@@ -262,17 +264,57 @@ def cursor_secret_token(secret):
     return token if isinstance(token, str) and token else None
 
 
+def cursor_token_expired(token):
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        return isinstance(exp, (int, float)) and exp <= datetime.now(timezone.utc).timestamp()
+    except (ValueError, json.JSONDecodeError):
+        return False
+
+
+def usable_cursor_token(token):
+    return token if isinstance(token, str) and token and not cursor_token_expired(token) else None
+
+
+def grok_auth_file():
+    override = os.environ.get("GROK_AUTH_PATH")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("GROK_HOME") or HOME / ".grok") / "auth.json"
+
+
 def cursor_token():
-    # Older Cursor installs keep the token in auth.json. Current ones leave
-    # {"storedIn": "os-secret-store"} and put the token in the secret store.
+    # Current Cursor/Grok sessions live in Grok's auth file. Older Cursor CLI
+    # installs keep the token in auth.json or the secret store.
+    expired = False
+
+    def take(token):
+        nonlocal expired
+        usable = usable_cursor_token(token)
+        if usable:
+            return usable
+        expired = expired or (isinstance(token, str) and bool(token))
+        return None
+
+    try:
+        grok_auth = json.loads(grok_auth_file().read_text())
+    except (OSError, json.JSONDecodeError):
+        grok_auth = None
+    session = grok_auth.get("cursor::session") if isinstance(grok_auth, dict) else None
+    token = take(session.get("key") if isinstance(session, dict) else None)
+    if token:
+        return token
     try:
         auth = json.loads((HOME / ".config/cursor/auth.json").read_text())
     except (OSError, json.JSONDecodeError):
         auth = None
-    if isinstance(auth, dict):
-        token = auth.get("accessToken")
-        if isinstance(token, str) and token:
-            return token
+    token = take(auth.get("accessToken") if isinstance(auth, dict) else None)
+    if token:
+        return token
     try:
         out = subprocess.run(
             ["secret-tool", "search", "--all", "service", "cursor-credentials"],
@@ -285,7 +327,7 @@ def cursor_token():
         out = ""
     for line in out.splitlines():
         if line.startswith("secret = "):
-            token = cursor_secret_token(line.split("=", 1)[1].strip())
+            token = take(cursor_secret_token(line.split("=", 1)[1].strip()))
             if token:
                 return token
     for path in (HOME / ".local/share/keyrings").glob("*.keyring"):
@@ -295,10 +337,10 @@ def cursor_token():
                 continue
             for line in block.splitlines():
                 if line.startswith("secret="):
-                    token = cursor_secret_token(line.split("=", 1)[1].strip())
+                    token = take(cursor_secret_token(line.split("=", 1)[1].strip()))
                     if token:
                         return token
-    raise RuntimeError("cursor login not found")
+    raise RuntimeError("cursor login expired" if expired else "cursor login not found")
 
 
 def cursor_rows():
